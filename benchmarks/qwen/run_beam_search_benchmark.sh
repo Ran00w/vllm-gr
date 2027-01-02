@@ -42,6 +42,11 @@ Common environment overrides:
   DISABLE_BEAM_GRAPH=0
   ENFORCE_EAGER=0
   ENABLE_PREFIX_CACHING=0
+  LANGUAGE_MODEL_ONLY=0       run only the text decoder, as Qwen3.5 requires
+  MAMBA_SSM_CACHE_DTYPE=      SSM state dtype, for example float32
+  DISABLE_NATIVE_COMPILATION=0  let GR own the graphs
+  DISABLE_PREFILL_GRAPH=0     keep GR Prefill graphs off
+  BEAM_BATCH_SIZES=           admitted prompt counts, for example "1" or "1 2 4"
   CONSTRAINT_TRIPLES=        existing real triples; empty generates synthetic
   SYNTHETIC_TOKEN_LAYOUT=spread  spread or low
   TIMELINE=0
@@ -100,6 +105,11 @@ ATTENTION_BACKEND="${ATTENTION_BACKEND:-CUSTOM}"
 DISABLE_BEAM_GRAPH="${DISABLE_BEAM_GRAPH:-0}"
 ENFORCE_EAGER="${ENFORCE_EAGER:-0}"
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-0}"
+LANGUAGE_MODEL_ONLY="${LANGUAGE_MODEL_ONLY:-0}"
+MAMBA_SSM_CACHE_DTYPE="${MAMBA_SSM_CACHE_DTYPE:-}"
+DISABLE_NATIVE_COMPILATION="${DISABLE_NATIVE_COMPILATION:-0}"
+DISABLE_PREFILL_GRAPH="${DISABLE_PREFILL_GRAPH:-0}"
+BEAM_BATCH_SIZES="${BEAM_BATCH_SIZES:-}"
 CONSTRAINT_TRIPLES="${CONSTRAINT_TRIPLES:-}"
 CONSTRAINT_ARTIFACT="${CONSTRAINT_ARTIFACT:-}"
 SYNTHETIC_TOKEN_LAYOUT="${SYNTHETIC_TOKEN_LAYOUT:-spread}"
@@ -240,6 +250,23 @@ if [[ "${ENFORCE_EAGER}" == "1" ]]; then
 fi
 if [[ "${ENABLE_PREFIX_CACHING}" == "1" ]]; then
   ARGS+=(--enable-prefix-caching)
+fi
+if [[ "${LANGUAGE_MODEL_ONLY}" == "1" ]]; then
+  ARGS+=(--language-model-only)
+fi
+if [[ -n "${MAMBA_SSM_CACHE_DTYPE}" ]]; then
+  ARGS+=(--mamba-ssm-cache-dtype "${MAMBA_SSM_CACHE_DTYPE}")
+fi
+if [[ "${DISABLE_NATIVE_COMPILATION}" == "1" ]]; then
+  ARGS+=(--disable-native-compilation)
+fi
+if [[ "${DISABLE_PREFILL_GRAPH}" == "1" ]]; then
+  ARGS+=(--disable-prefill-graph)
+fi
+if [[ -n "${BEAM_BATCH_SIZES}" ]]; then
+  # Word splitting turns the space-separated list into separate arguments.
+  # shellcheck disable=SC2206
+  ARGS+=(--beam-batch-sizes ${BEAM_BATCH_SIZES})
 fi
 if [[ -n "${TIMELINE_OUTPUT}" ]]; then
   ARGS+=(

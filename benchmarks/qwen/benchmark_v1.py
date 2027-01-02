@@ -330,7 +330,7 @@ def build_constraint_artifact(
 
 
 def canonical_gr_config(args: argparse.Namespace, artifact: ConstraintArtifact) -> dict[str, Any]:
-    return {
+    config: dict[str, Any] = {
         "beam_graph_enabled": not args.disable_beam_graph,
         "beam_width": [args.beam_width] * args.beam_steps,
         "max_decode_steps": args.beam_steps,
@@ -347,6 +347,12 @@ def canonical_gr_config(args: argparse.Namespace, artifact: ConstraintArtifact) 
         },
         "candidate_width": [args.beam_width] * args.beam_steps,
     }
+    # Only override the GR defaults when the caller asks for a shape.
+    if args.disable_prefill_graph:
+        config["prefill_graph_enabled"] = False
+    if args.beam_batch_sizes:
+        config["beam_batch_sizes"] = list(args.beam_batch_sizes)
+    return config
 
 
 def _sequence_token_ids(sequence: Any, prompt_ids: list[int]) -> list[int]:
@@ -547,6 +553,66 @@ def _environment(torch: Any) -> dict[str, Any]:
     }
 
 
+def build_engine_kwargs(
+    args: argparse.Namespace, *, max_model_len: int, max_num_batched_tokens: int
+) -> dict[str, Any]:
+    """Native engine arguments; hybrid options are added only on request."""
+    engine_kwargs: dict[str, Any] = {
+        **(
+            {"attention_config": {"backend": args.attention_backend}}
+            if args.attention_backend
+            else {}
+        ),
+        "model": args.model,
+        "trust_remote_code": args.trust_remote_code,
+        "max_logprobs": args.beam_width,
+        "async_scheduling": True,
+        "enable_prefix_caching": args.enable_prefix_caching,
+        "max_num_seqs": 1,
+        "max_num_batched_tokens": max_num_batched_tokens,
+        "max_model_len": max_model_len,
+        "gpu_memory_utilization": args.gpu_memory_utilization,
+        "enforce_eager": args.enforce_eager,
+        "dtype": args.dtype,
+        "seed": args.seed,
+    }
+    if args.language_model_only:
+        engine_kwargs["language_model_only"] = True
+    if args.mamba_ssm_cache_dtype is not None:
+        engine_kwargs["mamba_ssm_cache_dtype"] = args.mamba_ssm_cache_dtype
+    if args.disable_native_compilation:
+        # GR owns the Beam graphs, so hybrid admission needs both turned off.
+        engine_kwargs["compilation_config"] = {"mode": 0, "cudagraph_mode": "NONE"}
+    return engine_kwargs
+
+
+_READINESS_KEYS = (
+    "ready",
+    "platform",
+    "runner",
+    "versions",
+    "worker_classes",
+    "max_model_len",
+    "trie_count",
+    "constraint_digest",
+    "attention_by_kind",
+    "attention_implementations",
+    "graph",
+)
+
+
+def _worker_readiness(llm: Any) -> dict[str, Any] | None:
+    """Runner, graph and constraint evidence reported by the worker."""
+    try:
+        payload = llm.llm_engine.collective_rpc("get_gr_worker_readiness")[0]
+    except Exception as exc:  # noqa: BLE001 - evidence is best effort
+        print(f"worker readiness unavailable: {type(exc).__name__}: {exc}")
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return {key: payload[key] for key in _READINESS_KEYS if key in payload}
+
+
 def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     multiprocessing_method = configure_multiprocessing()
     import torch
@@ -598,31 +664,17 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         else None
     )
     timeline_trace_dir = Path(timeline_temp.name) if timeline_temp is not None else None
-    engine_kwargs: dict[str, Any] = {
-        **(
-            {"attention_config": {"backend": args.attention_backend}}
-            if args.attention_backend
-            else {}
-        ),
-        "model": args.model,
-        "trust_remote_code": args.trust_remote_code,
-        "max_logprobs": args.beam_width,
-        "async_scheduling": True,
-        "enable_prefix_caching": args.enable_prefix_caching,
-        "max_num_seqs": 1,
-        "max_num_batched_tokens": max_num_batched_tokens,
-        "max_model_len": max_model_len,
-        "gpu_memory_utilization": args.gpu_memory_utilization,
-        "enforce_eager": args.enforce_eager,
-        "dtype": args.dtype,
-        "seed": args.seed,
-    }
+    engine_kwargs = build_engine_kwargs(
+        args, max_model_len=max_model_len, max_num_batched_tokens=max_num_batched_tokens
+    )
     if timeline_trace_dir is not None:
         engine_kwargs["profiler_config"] = _profiler_config(args, timeline_trace_dir)
 
     timeline_run = None
+    readiness: dict[str, Any] | None = None
     try:
         with GRLLM(gr=gr_config, **engine_kwargs) as llm:
+            readiness = _worker_readiness(llm)
             for _ in range(args.warmup_runs):
                 _run_once(
                     llm,
@@ -707,6 +759,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             "async_scheduling": True,
             "constraint_backend": "canonical_cuda_constraint_table",
             "beam_graph_enabled": not args.disable_beam_graph,
+            "prefill_graph_enabled": False if args.disable_prefill_graph else None,
+            "beam_batch_sizes": list(args.beam_batch_sizes) if args.beam_batch_sizes else None,
             "max_model_len": max_model_len,
             "max_num_batched_tokens": max_num_batched_tokens,
             "max_num_seqs": 1,
@@ -714,8 +768,12 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             "gpu_memory_utilization": args.gpu_memory_utilization,
             "attention_backend": args.attention_backend,
             "enforce_eager": args.enforce_eager,
+            "native_compilation_disabled": args.disable_native_compilation,
+            "language_model_only": args.language_model_only,
+            "mamba_ssm_cache_dtype": args.mamba_ssm_cache_dtype,
             "dtype": args.dtype,
         },
+        "worker_readiness": readiness,
         **_metric_summaries(measured),
         "runs": measured,
         "environment": _environment(torch),
@@ -769,6 +827,32 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--disable-beam-graph", action="store_true")
     parser.add_argument("--enforce-eager", action="store_true")
     parser.add_argument("--enable-prefix-caching", action="store_true")
+    parser.add_argument(
+        "--language-model-only",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Run only the text decoder, as Qwen3.5 requires.",
+    )
+    parser.add_argument(
+        "--mamba-ssm-cache-dtype",
+        help="SSM state dtype, for example float32.",
+    )
+    parser.add_argument(
+        "--disable-native-compilation",
+        action="store_true",
+        help="Let GR own the graphs by turning native compilation and CUDA graphs off.",
+    )
+    parser.add_argument(
+        "--disable-prefill-graph",
+        action="store_true",
+        help="Keep GR Prefill graphs off.",
+    )
+    parser.add_argument(
+        "--beam-batch-sizes",
+        type=int,
+        nargs="+",
+        help="Admitted prompt counts per Beam request; defaults to the GR default.",
+    )
     parser.add_argument(
         "--timeline-output",
         help="Write a gzip Perfetto/Chrome trace from separate profiled runs.",
@@ -826,6 +910,13 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--timeline-requests must be in [1, requests]")
     if args.timeline_repeat <= 0:
         raise ValueError("--timeline-repeat must be positive")
+    if args.beam_batch_sizes is not None:
+        if not args.beam_batch_sizes:
+            raise ValueError("--beam-batch-sizes must not be empty")
+        if any(not 1 <= size <= 8 for size in args.beam_batch_sizes):
+            raise ValueError("--beam-batch-sizes entries must be in 1..8")
+        if list(args.beam_batch_sizes) != sorted(set(args.beam_batch_sizes)):
+            raise ValueError("--beam-batch-sizes must be sorted and unique")
     _timeline_target(args)
 
 

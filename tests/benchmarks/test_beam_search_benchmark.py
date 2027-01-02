@@ -288,19 +288,43 @@ def test_finalize_args_generates_self_contained_paths(tmp_path: Path) -> None:
     assert args.constraint_artifact.endswith("constraint_table_beam128.safetensors")
 
 
-def test_canonical_config_enables_cuda_artifact(tmp_path: Path) -> None:
-    args = Namespace(
-        disable_beam_graph=False,
-        beam_width=128,
-        beam_steps=3,
-        attention_backend="CUSTOM",
+def _cli_args(*extra: str) -> Namespace:
+    return benchmark.build_parser().parse_args(
+        [
+            "--model",
+            "model",
+            "--output-json",
+            "result.json",
+            "--workload-jsonl",
+            "workload.jsonl",
+            "--token-id-start",
+            "100",
+            "--token-id-end",
+            "200",
+            *extra,
+        ]
     )
-    artifact = benchmark.ConstraintArtifact(
+
+
+def _validated_cli_args(*extra: str) -> Namespace:
+    """Parser defaults that already satisfy every earlier validation check."""
+    args = _cli_args(*extra)
+    args.timeline_repeat = args.repeat
+    return args
+
+
+def _artifact(tmp_path: Path) -> Any:
+    return benchmark.ConstraintArtifact(
         path=(tmp_path / "table.safetensors").resolve(),
         artifact_digest="sha256:" + "a" * 64,
         tokenizer_digest="sha256:" + "b" * 64,
         vocab_size=151936,
     )
+
+
+def test_canonical_config_enables_cuda_artifact(tmp_path: Path) -> None:
+    args = _cli_args("--beam-width", "128", "--beam-steps", "3")
+    artifact = _artifact(tmp_path)
 
     config = benchmark.canonical_gr_config(args, artifact)
 
@@ -309,6 +333,105 @@ def test_canonical_config_enables_cuda_artifact(tmp_path: Path) -> None:
     assert config["max_decode_steps"] == 3
     assert config["constraint_table"]["backend"] == "cuda"
     assert config["constraint_table"]["path"] == str(artifact.path)
+    # The GR defaults stay untouched unless the caller asks for a shape.
+    assert "prefill_graph_enabled" not in config
+    assert "beam_batch_sizes" not in config
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_canonical_config_adds_requested_capture_shapes(tmp_path: Path) -> None:
+    args = _cli_args(
+        "--beam-width",
+        "128",
+        "--beam-steps",
+        "3",
+        "--disable-prefill-graph",
+        "--beam-batch-sizes",
+        "1",
+    )
+
+    config = benchmark.canonical_gr_config(args, _artifact(tmp_path))
+
+    assert config["prefill_graph_enabled"] is False
+    assert config["beam_batch_sizes"] == [1]
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_engine_kwargs_omit_hybrid_options_by_default() -> None:
+    kwargs = benchmark.build_engine_kwargs(
+        _cli_args(), max_model_len=1027, max_num_batched_tokens=1027
+    )
+
+    assert kwargs["max_num_seqs"] == 1
+    assert kwargs["async_scheduling"] is True
+    assert kwargs["attention_config"] == {"backend": "CUSTOM"}
+    assert "language_model_only" not in kwargs
+    assert "mamba_ssm_cache_dtype" not in kwargs
+    assert "compilation_config" not in kwargs
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_engine_kwargs_include_hybrid_options() -> None:
+    args = _cli_args(
+        "--language-model-only",
+        "--mamba-ssm-cache-dtype",
+        "float32",
+        "--disable-native-compilation",
+    )
+
+    kwargs = benchmark.build_engine_kwargs(args, max_model_len=1027, max_num_batched_tokens=1027)
+
+    assert kwargs["language_model_only"] is True
+    assert kwargs["mamba_ssm_cache_dtype"] == "float32"
+    assert kwargs["compilation_config"] == {"mode": 0, "cudagraph_mode": "NONE"}
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_worker_readiness_records_curated_evidence() -> None:
+    class _Engine:
+        def collective_rpc(self, name: str) -> list[dict[str, Any]]:
+            assert name == "get_gr_worker_readiness"
+            return [
+                {
+                    "ready": True,
+                    "runner": "vllm_gr.v1.worker.cuda.v2.model_runner.CudaGRModelRunnerV2",
+                    "graph": {"captured": [[1, 128, 0]], "fallback": {}, "fallback_shapes": {}},
+                    "gr_config": {"gr": {"beam_width": [128, 128, 128]}},
+                }
+            ]
+
+    class _LLM:
+        llm_engine = _Engine()
+
+    readiness = benchmark._worker_readiness(_LLM())
+
+    assert readiness is not None
+    assert readiness["ready"] is True
+    assert readiness["runner"].endswith("CudaGRModelRunnerV2")
+    assert readiness["graph"]["captured"] == [[1, 128, 0]]
+    assert "gr_config" not in readiness
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_worker_readiness_returns_none_when_unavailable() -> None:
+    class _Engine:
+        def collective_rpc(self, name: str) -> list[Any]:
+            raise RuntimeError("no worker")
+
+    class _LLM:
+        llm_engine = _Engine()
+
+    assert benchmark._worker_readiness(_LLM()) is None
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("sizes", [[], [0], [9], [2, 1], [1, 1]])  # type: ignore[misc]
+def test_validate_args_rejects_invalid_beam_batch_sizes(sizes: list[int]) -> None:
+    args = _validated_cli_args()
+    args.beam_batch_sizes = sizes
+
+    with pytest.raises(ValueError):
+        benchmark.validate_args(args)
 
 
 def test_timeline_profiles_repeat_runs_and_moves_gzip_trace(tmp_path: Path) -> None:

@@ -90,6 +90,26 @@ insufficient interval raises an error rather than selecting outside it. Syntheti
 are for performance/debugging only and are not a substitute for the business
 SID catalog.
 
+## Qwen3.5 hybrid models on CUDA V2
+
+Qwen3.5 needs the text decoder only, an FP32 SSM state and, for graph execution, native compilation and CUDA graphs turned off so GR owns the Beam graphs. One prompt is submitted per call, so `--beam-batch-sizes 1` matches the admitted shapes.
+
+```bash
+.venv/bin/python benchmarks/qwen/benchmark_v1.py \
+  --model /path/to/Qwen3.5-0.8B \
+  --output-json results/beam_search/qwen35-p0.json \
+  --workload-jsonl results/beam_search/workload.jsonl \
+  --token-id-start 1000 --token-id-end 2000 \
+  --context-len 1024 --beam-width 128 --beam-steps 3 --requests 1 \
+  --warmup-runs 1 --repeat 5 \
+  --language-model-only --mamba-ssm-cache-dtype float32 \
+  --disable-native-compilation --disable-prefill-graph --beam-batch-sizes 1
+```
+
+Add `--enforce-eager` for the eager baseline. Qwen3 runs are unchanged when none of these options are passed.
+
+Hybrid Beam rejects plain prefix caching, so `--enable-prefix-caching` fails here and a cache-hit measurement needs the User KV path. The result JSON also records `worker_readiness`: the runner class, the captured and fallback graph shapes and the constraint digests.
+
 ## Direct Python invocation
 
 Generate a workload independently so it can be inspected and reused across
